@@ -32,7 +32,16 @@ Prebuilt binaries and checksums are on the [latest release](https://github.com/D
 | macOS (Apple Silicon) | [Releases](https://github.com/Dirtybird99/Dirtybird-Zig-Miner/releases/latest) | `macos-arm64` tarball; portable SHA |
 | HiveOS / MMPOS | [Releases](https://github.com/Dirtybird99/Dirtybird-Zig-Miner/releases/latest) | `hiveos_mmpos.amd64` custom-miner package |
 
-**HiveOS / MMPOS** — copy the `hiveos_mmpos.amd64.tar.gz` asset URL from the latest release into the flight sheet's *Installation URL*.
+**HiveOS / MMPOS** — create a flight sheet with miner `Custom`, then:
+
+| Field | Value |
+|---|---|
+| Miner name | `dirtybird-zig-miner` |
+| Installation URL | the `hiveos_mmpos.amd64.tar.gz` asset URL from the latest release |
+| Hash algorithm | `astrobwt` |
+| Wallet and worker template | `%WAL%.%WORKER_NAME%` |
+
+The miner name must match exactly: it is `CUSTOM_NAME` in `config/h-manifest.conf` and the top-level directory inside the archive, and HiveOS looks the package up by that name. Anything else fails to install. It was `zig-miner` up to and including v0.4.2 — a rig set up against one of those releases needs the flight sheet re-applied.
 
 Each archive bundles the binary, a ready-to-edit **`config.json`** (pool + wallet presets), `README`, `LICENSE`, `THIRD-PARTY-LICENSES`, the launcher (`script.sh` / `start.bat`), and (Linux) the HiveOS `config/`. Verify with the release's `SHA256SUMS.txt`. Or [build from source](#build).
 
