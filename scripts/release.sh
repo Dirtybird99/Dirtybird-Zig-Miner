@@ -98,14 +98,23 @@ zipdir "${NAME}-win64-${VER}"
 rm -rf "$wd"
 
 # ---- HiveOS / MMPOS package (static amd64 binary + h-scripts) ----------------
-hd="$DIST/hive/zig-miner"
+# The directory name is the install identity: HiveOS unpacks the archive under
+# /hive/miners/custom/ and looks for the folder named in the flight sheet, which
+# must equal CUSTOM_NAME. The BINARY keeps its own name -- h-run.sh execs it, and
+# nothing outside the package cares what it is called.
+HIVE_NAME=dirtybird-zig-miner
+hd="$DIST/hive/$HIVE_NAME"
 mkdir -p "$hd"
 cp config/h-manifest.conf config/h-run.sh config/h-config.sh config/h-stats.sh README.md LICENSE "$hd/"
 "$ZIG" build -Dversion="$VERSION" -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl $X86 -p _build/hive
 cp _build/hive/bin/zig-miner "$hd/zig-miner"
 sed -i "s/^CUSTOM_VERSION=.*/CUSTOM_VERSION=$VERSION/" "$hd/h-manifest.conf"
 chmod +x "$hd/zig-miner" "$hd"/*.sh
-tar -C "$DIST/hive" --mode='u+rwx,go+rx' -czf "$DIST/dirtybird-zig-miner-${VER}.hiveos_mmpos.amd64.tar.gz" zig-miner
+# Guard the coupling above: a CUSTOM_NAME edit that forgets this directory
+# produces an archive HiveOS silently fails to install.
+grep -qx "CUSTOM_NAME=$HIVE_NAME" "$hd/h-manifest.conf" \
+  || { echo "CUSTOM_NAME in h-manifest.conf must equal the package dir ($HIVE_NAME)" >&2; exit 1; }
+tar -C "$DIST/hive" --mode='u+rwx,go+rx' -czf "$DIST/dirtybird-zig-miner-${VER}.hiveos_mmpos.amd64.tar.gz" "$HIVE_NAME"
 rm -rf "$DIST/hive"
 
 # ---- checksums ---------------------------------------------------------------
