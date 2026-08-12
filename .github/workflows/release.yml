@@ -63,7 +63,7 @@ jobs:
           BIN="smoke/Dirtybird-Zig-Miner-amd64-$V/zig-miner"
           test "$("$BIN" --version 2>&1)" = "zig-miner v$VERSION"
           "$BIN" --selftest
-          test "$(tar -xOf "dist/dirtybird-zig-miner-$V.hiveos_mmpos.amd64.tar.gz" zig-miner/h-manifest.conf | sed -n 's/^CUSTOM_VERSION=//p')" = "$VERSION"
+          test "$(tar -xOf "dist/dirtybird-zig-miner-$V.hiveos_mmpos.amd64.tar.gz" dirtybird-zig-miner/h-manifest.conf | sed -n 's/^CUSTOM_VERSION=//p')" = "$VERSION"
 
       - name: Publish immutable-ready GitHub Release
         env:
