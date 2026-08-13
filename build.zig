@@ -236,6 +236,26 @@ pub fn build(b: *std.Build) void {
     const difftest_step = b.step("difftest", "Differential fuzz vs a reference (oracle or daemon)");
     difftest_step.dependOn(&difftest_run.step);
 
+    // ---- sacheck (`zig build sacheck -- [num_nonces]`): element-for-element
+    // differential validation of sa_v114_pure.buildSA against libsais over REAL
+    // wolfCompute inputs. This is the gate any SA change must pass; the golden
+    // parity tests cover only three fixed blobs.
+    const sacheck = b.addExecutable(.{
+        .name = "sa_v114_check",
+        .root_source_file = b.path("src/sa_v114_check.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    if (want_pie) sacheck.pie = true;
+    sacheck.addCSourceFile(.{ .file = b.path("vendor/libsais/libsais.c"), .flags = &.{ "-O3", "-DNDEBUG" } });
+    sacheck.addIncludePath(b.path("vendor/libsais"));
+    sacheck.linkLibC();
+    b.installArtifact(sacheck);
+    const sacheck_run = b.addRunArtifact(sacheck);
+    if (b.args) |args| sacheck_run.addArgs(args);
+    const sacheck_step = b.step("sacheck", "Differential-validate sa_v114_pure vs libsais on real wolf inputs");
+    sacheck_step.dependOn(&sacheck_run.step);
+
     // ---- unit + parity tests (KAT pow("a"), per-stage + full-pipeline parity).
     const tests = b.addTest(.{
         .root_source_file = b.path("src/tests.zig"),
