@@ -284,6 +284,23 @@ const SuffixCtx = struct {
     }
 };
 
+/// The eight bytes after the shared 3-byte key at `pos`, as one big-endian
+/// word, zero-padded past `n`. Mirrors the C++ `suffix_prefix_after_key`:
+/// zero padding is order-consistent because equal words fall through to the
+/// full comparator, which applies the shorter-suffix-first tiebreak.
+inline fn prefixAfterKey(data: [*]const u8, n: u32, pos: u32) u64 {
+    const begin = pos + KEY_BYTES;
+    if (begin + 8 <= n) return std.mem.readInt(u64, data[begin..][0..8], .big);
+    var v: u64 = 0;
+    var sh: u6 = 56;
+    var p = begin;
+    while (p < n) : (p += 1) {
+        v |= @as(u64, data[p]) << sh;
+        sh -%= 8;
+    }
+    return v;
+}
+
 // Diagnostic instrumentation. Only src/prof.zig declares the root flag; normal
 // miner/bench roots leave this false, so all global writes/timers disappear.
 pub const INSTRUMENT = if (@hasDecl(@import("root"), "astrobwt_profile_enabled"))
@@ -442,23 +459,76 @@ const Builder = struct {
         c = 0;
         while (c < g) : (c += 1) order[c] -= 255;
 
+        // Column-equality mask (C++ PR #25): bit `rel` is set iff
+        // data[base + c*256 + rel] is identical across all g chunks. A
+        // fully-equal column TRIPLET collapses the per-rel run scan to one
+        // whole-group appendRun (every chunk shares the 3-byte key, and
+        // order[] is already in full-suffix order); a fully-equal NEXT column
+        // makes the stable insertion the identity permutation, so it is
+        // skipped. rel = 254/255 keys read into the following chunk, which the
+        // mask does not cover -- hence the rel <= 253 gate on the fast path.
+        var eq_mask: [8]u32 = .{0xFFFF_FFFF} ** 8;
+        if (comptime builtin.cpu.arch == .x86_64 and
+            std.Target.x86.featureSetHas(builtin.cpu.features, .avx2))
+        {
+            var lane: u32 = 0;
+            while (lane < 8) : (lane += 1) {
+                const first: @Vector(32, u8) = self.data[base + lane * 32 ..][0..32].*;
+                var acc: u32 = 0xFFFF_FFFF;
+                var cc: u32 = 1;
+                while (cc < g) : (cc += 1) {
+                    const cur: @Vector(32, u8) = self.data[base + (cc << 8) + lane * 32 ..][0..32].*;
+                    const eqbits: u32 = @bitCast(first == cur);
+                    acc &= eqbits;
+                    if (acc == 0) break;
+                }
+                eq_mask[lane] = acc;
+            }
+        } else {
+            var rc: u32 = 0;
+            while (rc < 256) : (rc += 1) {
+                const first = self.data[base + rc];
+                var cc: u32 = 1;
+                while (cc < g) : (cc += 1) {
+                    if (self.data[base + (cc << 8) + rc] != first) {
+                        eq_mask[rc >> 5] &= ~(@as(u32, 1) << @intCast(rc & 31));
+                        break;
+                    }
+                }
+            }
+        }
+        const colEq = struct {
+            inline fn at(mask: *const [8]u32, r: u32) bool {
+                return (mask[r >> 5] >> @intCast(r & 31)) & 1 != 0;
+            }
+        }.at;
+
         var rel: i32 = 255;
         while (rel >= 0) : (rel -= 1) {
             const relu: u32 = @intCast(rel);
             // Addresses identical to `data[order[i] + relu]`: one pointer bias
             // instead of `g` per-element decrements.
             const dr = self.data + relu;
-            // Group the sorted order[] into maximal same-3-byte-prefix runs.
-            var i: u32 = 0;
-            while (i < g) {
-                const key = load24(dr, order[i]);
-                var j = i + 1;
-                while (j < g and load24(dr, order[j]) == key) : (j += 1) {}
-                if (comptime INSTRUMENT) emit_key_loads += (j - i) + 1;
-                self.appendRun(order[i..j], relu);
-                i = j;
+            if (relu <= 253 and colEq(&eq_mask, relu) and
+                colEq(&eq_mask, relu + 1) and colEq(&eq_mask, relu + 2))
+            {
+                self.appendRun(order[0..g], relu);
+            } else {
+                // Group the sorted order[] into maximal same-3-byte-prefix runs.
+                var i: u32 = 0;
+                while (i < g) {
+                    const key = load24(dr, order[i]);
+                    var j = i + 1;
+                    while (j < g and load24(dr, order[j]) == key) : (j += 1) {}
+                    if (comptime INSTRUMENT) emit_key_loads += (j - i) + 1;
+                    self.appendRun(order[i..j], relu);
+                    i = j;
+                }
             }
             if (rel > 0) {
+                // Equal next column: every prepended byte is identical, the
+                // stable insertion is the identity -- skip it.
+                if (colEq(&eq_mask, relu - 1)) continue;
                 // Prepend one byte to every suffix, then stable-insert by that
                 // new leading byte -- the tails (rel+1 order) are already sorted.
                 // The new leading byte of order[x] at offset rel-1 is
@@ -563,6 +633,62 @@ pub fn buildSA(sc: *Scratch, data: [*]const u8, n: u32, flags: [*]const u8, sa_o
                 while (k < rl) : (k += 1) sa_out[out_pos + k] = @intCast(sc.arena[rb + k]);
             }
             out_pos += rl;
+        } else if (j == i + 2) {
+            // Two runs (the common multi-run case): each run is already
+            // suffix-sorted, so a linear merge straight from the arena replaces
+            // the gather + full re-sort. Each cursor caches the eight-byte
+            // big-endian word after the shared key (C++ PR #25's
+            // suffix_prefix_after_key) and reloads it only when it advances;
+            // the byte-walk comparator runs only when the cached words tie.
+            const dst: [*]u32 = @ptrCast(sa_out);
+            const rb2 = sorted[i + 1];
+            const la = runLen(r_i);
+            const lb = runLen(rb2);
+            const ba = runBegin(r_i);
+            const bb = runBegin(rb2);
+            var st: std.time.Timer = if (comptime INSTRUMENT) (std.time.Timer.start() catch unreachable) else undefined;
+            var ai: u32 = 0;
+            var bi: u32 = 0;
+            var m: u32 = 0;
+            var apos = sc.arena[ba];
+            var bpos = sc.arena[bb];
+            var apre = prefixAfterKey(data, n, apos);
+            var bpre = prefixAfterKey(data, n, bpos);
+            while (ai < la and bi < lb) {
+                if (apre < bpre or (apre == bpre and SuffixCtx.lessAfterKey(b.ctx, apos, bpos))) {
+                    dst[out_pos + m] = apos;
+                    m += 1;
+                    ai += 1;
+                    if (ai < la) {
+                        apos = sc.arena[ba + ai];
+                        apre = prefixAfterKey(data, n, apos);
+                    }
+                } else {
+                    dst[out_pos + m] = bpos;
+                    m += 1;
+                    bi += 1;
+                    if (bi < lb) {
+                        bpos = sc.arena[bb + bi];
+                        bpre = prefixAfterKey(data, n, bpos);
+                    }
+                }
+            }
+            while (ai < la) : (ai += 1) {
+                dst[out_pos + m] = sc.arena[ba + ai];
+                m += 1;
+            }
+            while (bi < lb) : (bi += 1) {
+                dst[out_pos + m] = sc.arena[bb + bi];
+                m += 1;
+            }
+            if (comptime INSTRUMENT) {
+                ns_msort += st.read();
+                stat_multi_pos += m;
+                acc_multi_pos += m;
+                acc_multi_buckets += 1;
+                acc_multi_runs += 2;
+            }
+            out_pos += m;
         } else {
             // Gather the bucket's runs straight into `sa_out` and sort them there,
             // rather than staging through a separate scratch buffer and copying
